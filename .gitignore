@@ -1,0 +1,13 @@
+# Local environment
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+
+# Never commit secrets, backups or local state
+*.keyzbak
+*.keyzbak.tmp
+*.log
+favourites.json
+backup-state.json
+.env*
