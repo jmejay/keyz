@@ -1,28 +1,27 @@
 #!/bin/bash
 # Installs keyz as a menu bar app that starts at login.
 set -euo pipefail
+umask 077
 DIR="$(cd "$(dirname "$0")" && pwd)"
 LABEL="com.local.keyz"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+LOG="$HOME/Library/Logs/keyz.log"
 
-[ -x "$DIR/.venv/bin/python" ] || python3 -m venv "$DIR/.venv"
-"$DIR/.venv/bin/pip" install -q --disable-pip-version-check rumps cryptography
+[ -x "$DIR/.venv/bin/python" ] || /usr/bin/env python3 -m venv "$DIR/.venv"
+"$DIR/.venv/bin/pip" install -q --disable-pip-version-check --only-binary=:all: -r "$DIR/requirements.txt"
 
-mkdir -p "$HOME/Library/LaunchAgents"
-cat > "$PLIST" <<PL
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-  <key>Label</key><string>$LABEL</string>
-  <key>ProgramArguments</key><array>
-    <string>$DIR/.venv/bin/python</string><string>$DIR/keyz.py</string>
-  </array>
-  <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
-  <key>ProcessType</key><string>Interactive</string>
-  <key>StandardErrorPath</key><string>/tmp/keyz.log</string>
-</dict></plist>
-PL
+mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
+# Build the plist with plistlib so unusual folder names can't break or inject into it.
+"$DIR/.venv/bin/python" - "$PLIST" "$LABEL" "$DIR" "$LOG" <<'PY'
+import plistlib, sys
+path, label, d, log = sys.argv[1:]
+with open(path, "wb") as f:
+    plistlib.dump({"Label": label,
+                   "ProgramArguments": [f"{d}/.venv/bin/python", f"{d}/keyz.py"],
+                   "RunAtLoad": True, "KeepAlive": {"SuccessfulExit": False},
+                   "ProcessType": "Interactive", "StandardErrorPath": log}, f)
+PY
+chmod 600 "$PLIST"
 
 launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
 for _ in 1 2 3 4 5 6 7 8 9 10; do   # wait for the old instance to unload

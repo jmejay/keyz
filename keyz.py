@@ -8,7 +8,7 @@ Run:  .venv/bin/python keyz.py                 menu bar app (needs rumps + crypt
       python3 keyz.py --web                     browser-only mode, zero dependencies
 
 Talks to the keychain via /usr/bin/security.
-The server binds to 127.0.0.1 only and every API call needs a per-run random token.
+The server binds to 127.0.0.1 only; see the Security section of README.md.
 """
 import base64
 import hashlib
@@ -25,7 +25,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
 SECURITY = "/usr/bin/security"
-TOKEN = secrets.token_urlsafe(24)
+SESSION = secrets.token_urlsafe(32)     # per-run API token, handed to the page via a one-time code
+MAX_BODY = 1 << 20
+CLIPBOARD_CLEAR_SECONDS = 30
+AUTH_GRACE_SECONDS = 60                 # one Touch ID / password approval covers this long
+SESSION_IDLE_SECONDS = 600              # the manager signs itself out after 10 min idle
+os.umask(0o077)                         # files keyz writes are private to you
 
 
 # ---------------------------------------------------------------- keychain ---
@@ -69,12 +74,15 @@ def list_items():
             key, val = m.group(1), _decode(m.group(2))
             if key in ("svce", "acct", "labl", "icmt", "desc"):
                 cur[key] = val
+                if key == "acct":
+                    cur["acct_set"] = val is not None
             elif key == "mdat" and val:
                 cur["mdat_raw"] = val
                 cur["mdat"] = val[:4] + "-" + val[4:6] + "-" + val[6:8]
     result = [{
         "service": i.get("svce") or "",
         "account": i.get("acct") or "",
+        "no_account": not i.get("acct_set", False),   # attribute absent, not just empty
         "label": i.get("labl") or "",
         "kind": i.get("desc") or "",
         "comment": i.get("icmt") or "",
@@ -89,19 +97,47 @@ def list_items():
     return result
 
 
-def _id_args(service, account):
-    args = ["-s", service]
-    if account:
-        args += ["-a", account]
-    return args
+def _id_args(service, account, no_account=False):
+    # Pass -a (even empty) so lookups match exactly one item. Without it, security
+    # returns the first item with that service, whatever its account. Items with no
+    # account attribute at all (made by some apps) can't be matched with -a, so they
+    # are looked up by service and then checked (see get_secret / delete_item).
+    return ["-s", service] if no_account else ["-s", service, "-a", account]
 
 
-def get_secret(service, account):
-    r = subprocess.run([SECURITY, "find-generic-password", *_id_args(service, account), "-w"],
-                       capture_output=True, text=True)
+def get_secret(service, account, no_account=False):
+    # -g prints `password: "text"` or, for non-ASCII / control chars, `password: 0xHEX ...`.
+    # (-w would print hex for those with no way to tell it apart from a literal hex value.)
+    r = subprocess.run([SECURITY, "find-generic-password",
+                        *_id_args(service, account, no_account), "-g"],
+                       capture_output=True, text=True, errors="surrogateescape")
     if r.returncode != 0:
-        raise RuntimeError(r.stderr.strip() or "not found / access denied")
-    return r.stdout.rstrip("\n")
+        raise RuntimeError((r.stderr.strip().splitlines() or ["not found / access denied"])[-1])
+    if no_account and '"acct"<blob>=<NULL>' not in r.stdout:
+        raise RuntimeError("ambiguous item: another key has the same service name")
+    line = next((l for l in r.stderr.splitlines() if l.startswith("password:")), None)
+    if line is None:
+        raise RuntimeError("could not read password")
+    val = line[len("password:"):].strip()
+    if val.startswith("0x"):
+        return bytes.fromhex(val.split()[0][2:]).decode("utf-8", "replace")
+    if val.startswith('"') and val.endswith('"') and len(val) >= 2:
+        return val[1:-1]
+    return ""                                   # `password: ` -> empty value
+
+
+_CTRL = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _validate(service, account, secret, label, comment):
+    if not service:
+        raise ValueError("service is required")
+    for name, v in (("service", service), ("account", account), ("label", label),
+                    ("comment", comment)):
+        if not isinstance(v, str) or len(v) > 1024 or _CTRL.search(v):
+            raise ValueError(f"{name} must be under 1024 chars with no control characters")
+    if not isinstance(secret, str) or len(secret) > MAX_CMD_BYTES or re.search(r"[\x00\r\n]", secret):
+        raise ValueError("secret must be under about 3 KB with no line breaks or NUL bytes")
 
 
 def _q(s: str) -> str:
@@ -109,19 +145,28 @@ def _q(s: str) -> str:
     return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
-def set_secret(service, account, secret, label="", comment=""):
-    for v in (service, account, secret, label, comment):
-        if "\n" in v or "\r" in v:
-            raise ValueError("values may not contain newlines")
-    if not service:
-        raise ValueError("service is required")
-    # Pass the command over stdin (security -i) so the secret never shows up in `ps`.
+# `security -i` reads commands with a fixed-size line buffer (~4 KB). A longer line is
+# split and the overflow runs as a *separate command*, so the whole line is capped.
+MAX_CMD_BYTES = 3500
+
+
+def _add_cmd(service, account, secret, label="", comment=""):
+    """Build the `security -i` command, refusing anything unsafe. Never writes."""
+    _validate(service, account, secret, label, comment)
     cmd = f"add-generic-password -U -s {_q(service)} -a {_q(account)}"
     if label:
         cmd += f" -l {_q(label)}"
     if comment:
         cmd += f" -j {_q(comment)}"
     cmd += f" -w {_q(secret)}\n"
+    if len(cmd.encode()) > MAX_CMD_BYTES:
+        raise ValueError("too long: keep the secret and names under about 3 KB in total")
+    return cmd
+
+
+def set_secret(service, account, secret, label="", comment=""):
+    # Passed over stdin (security -i) so the secret never shows up in `ps`.
+    cmd = _add_cmd(service, account, secret, label, comment)
     r = subprocess.run([SECURITY, "-i"], input=cmd, capture_output=True, text=True)
     if r.returncode != 0 or "error" in (r.stderr + r.stdout).lower():
         raise RuntimeError((r.stderr or r.stdout).strip() or "failed to save")
@@ -146,13 +191,20 @@ def set_fav(service, account, on):
         json.dump(sorted(favs), f, indent=1)
 
 
+def is_protected(service, account):
+    return (service, account) == PASS_ID
+
+
 def in_menu(item):
     """Shown in the menu bar Copy list: created by keyz, or starred."""
-    return item["comment"] == "keyz" or item["fav"]
+    return (item["comment"] == "keyz" or item["fav"]) and not is_protected(item["service"], item["account"])
 
 
-def delete_item(service, account):
-    r = subprocess.run([SECURITY, "delete-generic-password", *_id_args(service, account)],
+def delete_item(service, account, no_account=False):
+    if no_account and sum(i["service"] == service for i in list_items()) != 1:
+        raise RuntimeError("ambiguous item: delete it in Keychain Access instead")
+    r = subprocess.run([SECURITY, "delete-generic-password",
+                        *_id_args(service, account, no_account)],
                        capture_output=True, text=True)
     if r.returncode != 0:
         raise RuntimeError(r.stderr.strip() or "delete failed")
@@ -160,20 +212,99 @@ def delete_item(service, account):
 
 
 def copy_to_clipboard(text):
-    subprocess.run(["/usr/bin/pbcopy"], input=text, text=True, check=True)
+    """Copy, mark as concealed/transient so clipboard managers skip it, clear after 30 s."""
+    try:
+        from AppKit import NSPasteboard, NSPasteboardTypeString
+        pb = NSPasteboard.generalPasteboard()
+        try:   # macOS 12+: keep it on this Mac (no Universal Clipboard)
+            from AppKit import NSPasteboardContentsCurrentHostOnly
+            pb.prepareForNewContentsWithOptions_(NSPasteboardContentsCurrentHostOnly)
+        except (ImportError, AttributeError):
+            pb.clearContents()
+        types = [NSPasteboardTypeString, "org.nspasteboard.ConcealedType",
+                 "org.nspasteboard.TransientType"]
+        pb.declareTypes_owner_(types, None)
+        for t in types:
+            pb.setString_forType_(text, t)
+        stamp = pb.changeCount()
+
+        def clear():
+            if pb.changeCount() == stamp:       # only if you haven't copied something else
+                pb.clearContents()
+    except ImportError:                         # --web mode without PyObjC
+        subprocess.run(["/usr/bin/pbcopy"], input=text, text=True, check=True)
+
+        def clear():
+            cur = subprocess.run(["/usr/bin/pbpaste"], capture_output=True, text=True).stdout
+            if cur == text:
+                subprocess.run(["/usr/bin/pbcopy"], input="", text=True)
+    t = threading.Timer(CLIPBOARD_CLEAR_SECONDS, clear)
+    t.daemon = True
+    t.start()
+
+
+# ------------------------------------------------------------ user presence ---
+# Like Keychain Access: showing or copying a secret needs Touch ID or your Mac password.
+
+_auth = {}                                  # scope -> approval expiry
+_auth_lock = threading.Lock()
+_last_seen = {"t": time.time()}
+
+
+def require_user(reason, scope=None):
+    """Block until the user approves with Touch ID / Mac password, or raise. Fails closed.
+    With a scope (one key), the approval covers just that key for AUTH_GRACE_SECONDS;
+    without one, it covers only this action."""
+    with _auth_lock:                       # one prompt at a time
+        if scope is not None and time.time() < _auth.get(scope, 0):
+            return
+        try:
+            from LocalAuthentication import LAContext, LAPolicyDeviceOwnerAuthentication
+        except ImportError:
+            raise PermissionError("Touch ID / password check unavailable: run ./install.sh")
+        ctx = LAContext.alloc().init()
+        done, result = threading.Event(), {}
+
+        def reply(ok, _err):               # runs on a framework queue, not the main thread
+            result["ok"] = bool(ok)
+            done.set()
+
+        ctx.evaluatePolicy_localizedReason_reply_(LAPolicyDeviceOwnerAuthentication,
+                                                  reason, reply)
+        if not done.wait(180) or not result.get("ok"):
+            raise PermissionError("not authorised")
+        if scope is not None:
+            _auth[scope] = time.time() + AUTH_GRACE_SECONDS
+
+
+def lock_now():
+    """Forget any approval and sign out the manager (screen lock, idle timeout, menu)."""
+    global SESSION
+    _auth.clear()
+    SESSION = secrets.token_urlsafe(32)
+    with _codes_lock:
+        _codes.clear()
 
 
 # ------------------------------------------------------------------ backup ---
-# Encrypted backups of keyz items to iCloud Drive.
-# Format: JSON {v, kdf: scrypt params + salt, nonce, ct}, AES-256-GCM.
-# The passphrase lives in the keychain (so daily backups run unattended) --
-# keep a copy of it somewhere else too, or a backup is useless if this Mac is gone.
+# Encrypted backups of keyz items to iCloud Drive, using public-key encryption:
+#
+#   setup:   passphrase --scrypt--> X25519 private key. Only the PUBLIC key (and the
+#            scrypt salt) is kept on this Mac. The passphrase is never stored.
+#   backup:  fresh ephemeral X25519 key per file -> ECDH with the public key -> HKDF-SHA256
+#            -> AES-256-GCM. Needs no secret, so it runs unattended.
+#   restore: passphrase -> private key -> decrypt. Only someone with the passphrase can.
+#
+# v1 files (older keyz: AES-GCM keyed straight from scrypt(passphrase)) still restore.
 
 BACKUP_DIR = os.path.expanduser("~/Library/Mobile Documents/com~apple~CloudDocs/keyz-backups")
-PASS_ID = ("keyz-backup-passphrase", "keyz")   # comment "keyz-internal": never backed up/listed
+PASS_ID = ("keyz-backup-passphrase", "keyz")   # older keyz stored the passphrase here; migrated away
+KEY_FILE = os.path.expanduser("~/Library/Application Support/keyz/backup-key.json")
 KEEP_BACKUPS = 30
 STATE_FILE = os.path.expanduser("~/Library/Application Support/keyz/backup-state.json")
 SCRYPT = {"n": 2 ** 17, "r": 8, "p": 1}
+_b64e = lambda b: base64.b64encode(b).decode()
+_b64d = base64.b64decode
 
 
 def _derive(passphrase, salt, n, r, p):
@@ -181,42 +312,126 @@ def _derive(passphrase, salt, n, r, p):
     return Scrypt(salt=salt, length=32, n=n, r=r, p=p).derive(passphrase.encode())
 
 
-def encrypt(plaintext: bytes, passphrase: str) -> bytes:
+def _kdf_ok(k):
+    return (isinstance(k, dict) and k.get("name") == "scrypt"
+            and all(isinstance(k.get(x), int) for x in ("n", "r", "p"))
+            and 2 ** 14 <= k["n"] <= 2 ** 18 and (k["n"] & (k["n"] - 1)) == 0
+            and k["r"] == 8 and 1 <= k["p"] <= 2)          # caps memory at 256 MB
+
+
+def _private_key(passphrase, kdf):
+    from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+    seed = _derive(passphrase, _b64d(kdf["salt"]), kdf["n"], kdf["r"], kdf["p"])
+    return X25519PrivateKey.from_private_bytes(seed)
+
+
+def _raw_pub(key):
+    from cryptography.hazmat.primitives import serialization as ser
+    return key.public_bytes(ser.Encoding.Raw, ser.PublicFormat.Raw)
+
+
+def _wrap_key(shared, eph_pub, recipient_pub):
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+    return HKDF(algorithm=hashes.SHA256(), length=32, salt=eph_pub + recipient_pub,
+                info=b"keyz-backup-v2").derive(shared)
+
+
+def make_backup_key(passphrase):
+    """Derive the key pair from a passphrase. Returns the public info to keep (no secrets)."""
+    if len(passphrase) < 12:
+        raise ValueError("use at least 12 characters")
+    kdf = dict(SCRYPT, name="scrypt", salt=_b64e(os.urandom(16)))
+    return {"v": 2, "kdf": kdf, "pub": _b64e(_raw_pub(_private_key(passphrase, kdf).public_key()))}
+
+
+def save_backup_key(info):
+    os.makedirs(os.path.dirname(KEY_FILE), exist_ok=True)
+    tmp = KEY_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(info, f)
+    os.replace(tmp, KEY_FILE)
+
+
+def backup_key():
+    try:
+        with open(KEY_FILE) as f:
+            info = json.load(f)
+        if info.get("v") == 2 and _kdf_ok(info.get("kdf")) and len(_b64d(info["pub"])) == 32:
+            return info
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    return None
+
+
+def backup_configured():
+    return backup_key() is not None
+
+
+def has_legacy_passphrase():
+    """Older keyz kept the passphrase in the keychain. Checks without reading it."""
+    return subprocess.run([SECURITY, "find-generic-password", *_id_args(*PASS_ID)],
+                          capture_output=True).returncode == 0
+
+
+def migrate_legacy_passphrase():
+    """One-time: turn a stored passphrase into a public key. The stored passphrase is only
+    deleted later, once the user confirms they have their own copy (menu item)."""
+    if has_legacy_passphrase() and not backup_configured():
+        save_backup_key(make_backup_key(get_secret(*PASS_ID)))
+
+
+def encrypt(plaintext: bytes, key_info: dict) -> bytes:
+    """Encrypt to the backup public key. No secret needed."""
+    from cryptography.hazmat.primitives.asymmetric.x25519 import (X25519PrivateKey,
+                                                                  X25519PublicKey)
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-    salt, nonce = os.urandom(16), os.urandom(12)
-    key = _derive(passphrase, salt, **SCRYPT)
-    header = {"v": 1, "kdf": dict(SCRYPT, name="scrypt", salt=base64.b64encode(salt).decode()),
-              "cipher": "aes-256-gcm", "nonce": base64.b64encode(nonce).decode()}
-    aad = json.dumps(header, sort_keys=True).encode()  # header is authenticated too
+    recipient = _b64d(key_info["pub"])
+    eph = X25519PrivateKey.generate()
+    eph_pub = _raw_pub(eph.public_key())
+    key = _wrap_key(eph.exchange(X25519PublicKey.from_public_bytes(recipient)), eph_pub, recipient)
+    nonce = os.urandom(12)
+    header = {"v": 2, "kdf": key_info["kdf"], "pub": key_info["pub"], "eph": _b64e(eph_pub),
+              "cipher": "x25519-hkdf-sha256-aes-256-gcm", "nonce": _b64e(nonce)}
+    aad = json.dumps(header, sort_keys=True).encode()          # header is authenticated too
     ct = AESGCM(key).encrypt(nonce, plaintext, aad)
-    return json.dumps(dict(header, ct=base64.b64encode(ct).decode()), indent=1).encode()
+    return json.dumps(dict(header, ct=_b64e(ct)), indent=1).encode()
 
 
 def decrypt(blob: bytes, passphrase: str) -> bytes:
     from cryptography.exceptions import InvalidTag
+    from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PublicKey
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-    d = json.loads(blob)
-    header = {k: d[k] for k in ("v", "kdf", "cipher", "nonce")}
-    k = d["kdf"]
-    key = _derive(passphrase, base64.b64decode(k["salt"]), k["n"], k["r"], k["p"])
     try:
-        return AESGCM(key).decrypt(base64.b64decode(d["nonce"]), base64.b64decode(d["ct"]),
+        d = json.loads(blob)
+        v = d["v"]
+        fields = {1: ("v", "kdf", "cipher", "nonce"),
+                  2: ("v", "kdf", "pub", "eph", "cipher", "nonce")}[v]
+        header = {f: d[f] for f in fields}
+        ok = _kdf_ok(d["kdf"]) and d["cipher"] == {1: "aes-256-gcm",
+                                                   2: "x25519-hkdf-sha256-aes-256-gcm"}[v]
+        if v == 2:
+            ok = ok and len(_b64d(d["pub"])) == 32 and len(_b64d(d["eph"])) == 32
+    except (ValueError, KeyError, TypeError, AttributeError):
+        ok = False
+    if not ok:
+        raise ValueError("not a valid keyz backup file")
+    k = d["kdf"]
+    if v == 1:
+        key = _derive(passphrase, _b64d(k["salt"]), k["n"], k["r"], k["p"])
+    else:
+        priv = _private_key(passphrase, k)
+        recipient = _b64d(d["pub"])
+        if not secrets.compare_digest(_raw_pub(priv.public_key()), recipient):
+            raise ValueError("wrong passphrase or corrupted backup")
+        eph_pub = _b64d(d["eph"])
+        key = _wrap_key(priv.exchange(X25519PublicKey.from_public_bytes(eph_pub)), eph_pub,
+                        recipient)
+    try:
+        return AESGCM(key).decrypt(_b64d(d["nonce"]), _b64d(d["ct"]),
                                    json.dumps(header, sort_keys=True).encode())
     except InvalidTag:
         raise ValueError("wrong passphrase or corrupted backup") from None
-
-
-def backup_passphrase():
-    try:
-        return get_secret(*PASS_ID)
-    except RuntimeError:
-        return None
-
-
-def set_backup_passphrase(pw):
-    if len(pw) < 12:
-        raise ValueError("use at least 12 characters")
-    set_secret(*PASS_ID, pw, label="keyz backup passphrase", comment="keyz-internal")
 
 
 def list_backups():
@@ -234,7 +449,8 @@ def last_backup_time():
 def fingerprint(items):
     """Changes whenever a keyz key is added, edited or deleted (no secrets read)."""
     rows = sorted((i["service"], i["account"], i["label"], i["mdat_raw"])
-                  for i in items if i["comment"] == "keyz")
+                  for i in items if i["comment"] == "keyz"
+                  and not is_protected(i["service"], i["account"]))
     return hashlib.sha256(json.dumps(rows).encode()).hexdigest()
 
 
@@ -251,13 +467,14 @@ def needs_backup(items):
 
 
 def backup_now():
-    pw = backup_passphrase()
-    if not pw:
+    key_info = backup_key()
+    if key_info is None:
         raise RuntimeError("backup not set up yet")
-    items = [i for i in list_items() if i["comment"] == "keyz"]
+    items = [i for i in list_items()
+             if i["comment"] == "keyz" and not is_protected(i["service"], i["account"])]
     payload = [dict(service=i["service"], account=i["account"], label=i["label"],
                     secret=get_secret(i["service"], i["account"])) for i in items]
-    blob = encrypt(json.dumps({"created": time.time(), "items": payload}).encode(), pw)
+    blob = encrypt(json.dumps({"created": time.time(), "items": payload}).encode(), key_info)
     os.makedirs(BACKUP_DIR, exist_ok=True)
     path = os.path.join(BACKUP_DIR, time.strftime("keyz-%Y-%m-%d-%H%M%S.keyzbak"))
     tmp = path + ".tmp"
@@ -272,62 +489,163 @@ def backup_now():
     return path, len(payload)
 
 
-def restore(path, passphrase):
+def load_backup(path, passphrase):
+    """Decrypt and fully validate a backup. Returns rows; writes nothing."""
     with open(path, "rb") as f:
-        data = json.loads(decrypt(f.read(), passphrase))
-    for i in data["items"]:
-        set_secret(i["service"], i["account"], i["secret"], i.get("label", ""), "keyz")
-    return len(data["items"])
+        blob = f.read(50 << 20)
+    data = json.loads(decrypt(blob, passphrase))
+    items = data.get("items") if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        raise ValueError("not a valid keyz backup file")
+    clean = []
+    for i in items:
+        if not isinstance(i, dict):
+            raise ValueError("not a valid keyz backup file")
+        row = (i.get("service"), i.get("account", ""), i.get("secret"), i.get("label", ""))
+        _add_cmd(row[0], row[1], row[2], row[3], "keyz")   # check all before writing any
+        if not is_protected(row[0], row[1]):
+            clean.append(row)
+    return clean
+
+
+def describe_restore(rows):
+    """Plain-text summary of what a restore would add or overwrite (names only)."""
+    existing = {(i["service"], i["account"]) for i in list_items()}
+    lines = [("overwrite  " if (s, a) in existing else "add        ") + s + (f" / {a}" if a else "")
+             for s, a, _, _ in rows]
+    more = f"\n… and {len(lines) - 20} more" if len(lines) > 20 else ""
+    return "\n".join(lines[:20]) + more
+
+
+def apply_restore(rows):
+    for service, account, secret, label in rows:
+        set_secret(service, account, secret, label, "keyz")
+    return len(rows)
+
+
+def restore(path, passphrase):
+    return apply_restore(load_backup(path, passphrase))
 
 
 # ------------------------------------------------------------------ server ---
 
+_codes, _codes_lock = {}, threading.Lock()
+
+
+def new_launch_url(port):
+    """A URL carrying a single-use code (valid 60 s) that the page swaps for the session token.
+    Only the spent code ever lands in browser history."""
+    code = secrets.token_urlsafe(24)
+    with _codes_lock:
+        now = time.time()
+        for c in [c for c, exp in _codes.items() if exp < now]:
+            del _codes[c]
+        _codes[code] = now + 60
+    return f"http://127.0.0.1:{port}/#c={code}"
+
+
+def _redeem(code):
+    with _codes_lock:
+        exp = _codes.pop(code, None) if isinstance(code, str) else None
+    return exp is not None and exp >= time.time()
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "keyz"
+    sys_version = ""
 
     def log_message(self, *a):
         pass
 
-    def _host_ok(self):
-        port = self.server.server_address[1]
-        return self.headers.get("Host") in (f"127.0.0.1:{port}", f"localhost:{port}")
+    def _origin(self):
+        return f"http://127.0.0.1:{self.server.server_address[1]}"
 
-    def _send(self, code, body, ctype="application/json"):
+    def _host_ok(self):
+        # Rejects DNS-rebinding (Host is the attacker's name) and cross-site requests.
+        if self.headers.get("Host") != f"127.0.0.1:{self.server.server_address[1]}":
+            return False
+        origin = self.headers.get("Origin")
+        return origin is None or origin == self._origin()
+
+    def _send(self, code, body, ctype="application/json", nonce=None):
         data = body if isinstance(body, bytes) else json.dumps(body).encode()
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Cross-Origin-Opener-Policy", "same-origin")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        src = f"'nonce-{nonce}'" if nonce else "'none'"
         self.send_header("Content-Security-Policy",
-                         "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'")
+                         f"default-src 'none'; script-src {src}; style-src {src}; "
+                         "connect-src 'self'; base-uri 'none'; frame-ancestors 'none'")
         self.end_headers()
         self.wfile.write(data)
 
     def do_GET(self):
         if not self._host_ok():
-            return self._send(403, {"error": "bad host"})
+            return self._send(403, {"error": "forbidden"})
         if urlparse(self.path).path == "/":
-            return self._send(200, PAGE.encode(), "text/html; charset=utf-8")
+            nonce = secrets.token_urlsafe(16)
+            return self._send(200, PAGE.replace("__NONCE__", nonce).encode(),
+                              "text/html; charset=utf-8", nonce=nonce)
         self._send(404, {"error": "not found"})
 
     def do_POST(self):
-        if not self._host_ok() or not secrets.compare_digest(
-                self.headers.get("X-Keyz-Token", ""), TOKEN):
+        path = urlparse(self.path).path
+        if (not self._host_ok() or self.headers.get("Content-Type") != "application/json"
+                or self.headers.get("X-Keyz") != "1"):
             return self._send(403, {"error": "forbidden"})
         try:
             n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return self._send(400, {"error": "bad request"})
+        if not 0 <= n <= MAX_BODY:
+            return self._send(413, {"error": "too large"})
+        if path == "/api/session":
+            try:
+                code = json.loads(self.rfile.read(n) or b"{}").get("code")
+            except (ValueError, AttributeError):
+                code = None
+            if _redeem(code):
+                _last_seen["t"] = time.time()
+                return self._send(200, {"token": SESSION})
+            return self._send(403, {"error": "link expired: open keyz from the menu bar again"})
+        if not secrets.compare_digest(self.headers.get("X-Keyz-Token", ""), SESSION):
+            return self._send(403, {"error": "signed out"})
+        if time.time() - _last_seen["t"] > SESSION_IDLE_SECONDS:
+            lock_now()
+            return self._send(403, {"error": "signed out"})
+        _last_seen["t"] = time.time()
+        try:
             body = json.loads(self.rfile.read(n) or b"{}")
+            if not isinstance(body, dict):
+                raise ValueError("bad request")
             s, a = body.get("service", ""), body.get("account", "")
-            path = urlparse(self.path).path
+            na = body.get("no_account") is True
+            if not isinstance(s, str) or not isinstance(a, str):
+                raise ValueError("bad request")
             if path == "/api/list":
                 return self._send(200, {"items": list_items()})
             if path == "/api/reveal":
-                return self._send(200, {"secret": get_secret(s, a)})
+                require_user(f"show the value of {s}", scope=(s, a, na))
+                return self._send(200, {"secret": get_secret(s, a, na)})
             if path == "/api/copy":
-                copy_to_clipboard(get_secret(s, a))
+                require_user(f"copy the value of {s}", scope=(s, a, na))
+                copy_to_clipboard(get_secret(s, a, na))
                 return self._send(200, {"ok": True})
+            if path in ("/api/save", "/api/fav", "/api/delete") and is_protected(s, a):
+                raise ValueError("the backup passphrase is managed from the menu bar "
+                                 "(iCloud backup > Change passphrase)")
             if path == "/api/save":
+                if na:
+                    raise ValueError("this item has no account; edit it in Keychain Access")
+                _add_cmd(s, a, body.get("secret", ""), body.get("label", ""),
+                         body.get("comment", ""))           # validate before prompting
+                require_user(f"save {s}")
                 set_secret(s, a, body.get("secret", ""), body.get("label", ""),
                            body.get("comment", ""))
                 return self._send(200, {"ok": True})
@@ -335,7 +653,8 @@ class Handler(BaseHTTPRequestHandler):
                 set_fav(s, a, bool(body.get("on")))
                 return self._send(200, {"ok": True})
             if path == "/api/delete":
-                delete_item(s, a)
+                require_user(f"delete {s}")
+                delete_item(s, a, na)
                 return self._send(200, {"ok": True})
             self._send(404, {"error": "not found"})
         except Exception as e:  # report to UI
@@ -345,7 +664,7 @@ class Handler(BaseHTTPRequestHandler):
 PAGE = r"""<!doctype html>
 <html><head><meta charset="utf-8"><title>keyz</title>
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<style>
+<style nonce="__NONCE__">
 :root{--bg:#f6f6f4;--fg:#1d1d1f;--mut:#6e6e73;--card:#fff;--line:#e3e3e0;--acc:#0a66ff;--bad:#d70015}
 @media (prefers-color-scheme:dark){:root{--bg:#161617;--fg:#f2f2f2;--mut:#98989d;--card:#1f1f21;--line:#2f2f32;--acc:#4c8dff;--bad:#ff453a}}
 *{box-sizing:border-box}body{margin:0;font:14px/1.4 -apple-system,BlinkMacSystemFont,sans-serif;background:var(--bg);color:var(--fg)}
@@ -363,15 +682,15 @@ dialog{border:1px solid var(--line);border-radius:12px;background:var(--card);co
 dialog::backdrop{background:#0006}dialog label{display:block;margin:10px 0 4px;color:var(--mut);font-size:12px}dialog input{width:100%}
 .row{display:flex;gap:8px;justify-content:flex-end;margin-top:16px}
 #toast{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);background:var(--fg);color:var(--bg);padding:8px 14px;border-radius:8px;opacity:0;transition:.2s}
-#toast.on{opacity:1}
+#toast.on{opacity:1}#count{margin-bottom:8px}#dt{margin:0}
 </style></head><body>
 <header><h1>🔑 keyz</h1><input id="q" placeholder="Search service, account, label…" autofocus>
 <label class="chk"><input type="checkbox" id="mine"> only menu items (★ + keyz)</label>
-<button onclick="load()">↻</button><button class="pri" onclick="edit()">+ New key</button></header>
-<main><div id="count" class="mut" style="margin-bottom:8px"></div>
+<button id="reload">↻</button><button class="pri" id="new">+ New key</button></header>
+<main><div id="count" class="mut"></div>
 <table><thead><tr><th title="Star to show in the menu bar">★</th><th>Service</th><th>Account</th><th>Value</th><th>Modified</th><th></th></tr></thead><tbody id="rows"></tbody></table></main>
 <dialog id="dlg"><form method="dialog" id="f">
-<h3 id="dt" style="margin:0">New key</h3>
+<h3 id="dt">New key</h3>
 <label>Service (name)</label><input name="service" required>
 <label>Account</label><input name="account" placeholder="e.g. your username / env">
 <label>Secret</label><input name="secret" type="password" required autocomplete="off">
@@ -379,29 +698,32 @@ dialog::backdrop{background:#0006}dialog label{display:block;margin:10px 0 4px;c
 <div class="row"><button value="cancel" formnovalidate>Cancel</button><button class="pri" value="ok">Save</button></div>
 </form></dialog>
 <div id="toast"></div>
-<script>
-const TOKEN = new URLSearchParams(location.hash.slice(1)).get('t');
+<script nonce="__NONCE__">
+let TOKEN = sessionStorage.getItem('keyz');   // per-tab, per-origin; never in the URL
+const CODE = new URLSearchParams(location.hash.slice(1)).get('c');
 history.replaceState(null,'',location.pathname);
-let items=[], shown={};
+let items=[], shown={}, view=[];
 const $=s=>document.querySelector(s);
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 function toast(m){const t=$('#toast');t.textContent=m;t.classList.add('on');clearTimeout(t._h);t._h=setTimeout(()=>t.classList.remove('on'),1800)}
-async function api(p,b={}){const r=await fetch('/api/'+p,{method:'POST',headers:{'X-Keyz-Token':TOKEN,'Content-Type':'application/json'},body:JSON.stringify(b)});
- const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);return j}
-const key=i=>i.service+'\u0000'+i.account;
+async function api(p,b={}){const r=await fetch('/api/'+p,{method:'POST',headers:{'X-Keyz':'1','X-Keyz-Token':TOKEN||'','Content-Type':'application/json'},body:JSON.stringify(b)});
+ const j=await r.json();if(r.status===403&&p!=='session')signedOut();if(!r.ok)throw new Error(j.error||r.status);return j}
+function signedOut(){TOKEN=null;sessionStorage.removeItem('keyz');items=[];shown={};render();
+ $('#count').textContent='Signed out. Open keyz from the 🔑 menu bar icon to continue.'}
+const key=i=>i.service+'\u0000'+i.account+'\u0000'+i.no_account;
 async function load(){try{items=(await api('list')).items;shown={};render()}catch(e){toast('Error: '+e.message)}}
 function render(){const q=$('#q').value.toLowerCase(),mine=$('#mine').checked;
  const v=items.filter(i=>(!mine||i.fav||i.comment==='keyz')&&(i.service+' '+i.account+' '+i.label).toLowerCase().includes(q));
  $('#count').textContent=v.length+' of '+items.length+' generic passwords';
- $('#rows').innerHTML=v.map((i,n)=>{const k=key(i);return `<tr data-k="${esc(k)}"><td><button data-a="fav" class="star" title="Show in menu bar">${i.fav?'★':'☆'}</button></td><td>${esc(i.service)}${i.label&&i.label!==i.service?`<div class="mut">${esc(i.label)}</div>`:''}</td>
+ view=v;$('#rows').innerHTML=v.map((i,n)=>{const k=key(i);return `<tr data-n="${n}"><td><button data-a="fav" class="star" title="Show in menu bar">${i.fav?'★':'☆'}</button></td><td>${esc(i.service)}${i.label&&i.label!==i.service?`<div class="mut">${esc(i.label)}</div>`:''}</td>
  <td>${esc(i.account)}</td><td class="sec">${k in shown?esc(shown[k]):'<span class="mut">••••••••</span>'}</td><td class="mut">${esc(i.modified)}</td>
  <td class="act"><button data-a="reveal">${k in shown?'Hide':'Reveal'}</button> <button data-a="copy">Copy</button> <button data-a="edit">Edit</button> <button data-a="del" class="bad">Delete</button></td></tr>`}).join('')}
-$('#rows').onclick=async e=>{const b=e.target.closest('button');if(!b)return;const k=b.closest('tr').dataset.k;const i=items.find(x=>key(x)===k);
- const id={service:i.service,account:i.account};
- try{if(b.dataset.a==='reveal'){if(k in shown)delete shown[k];else shown[k]=(await api('reveal',id)).secret;render()}
+$('#rows').onclick=async e=>{const b=e.target.closest('button');if(!b)return;const i=view[+b.closest('tr').dataset.n];if(!i)return;const k=key(i);
+ const id={service:i.service,account:i.account,no_account:i.no_account};
+ try{if(b.dataset.a==='reveal'){if(k in shown)delete shown[k];else{shown[k]=(await api('reveal',id)).secret;setTimeout(()=>{delete shown[k];render()},30000)}render()}
  else if(b.dataset.a==='fav'){await api('fav',{...id,on:!i.fav});i.fav=!i.fav;render();toast(i.fav?'Added to menu bar':'Removed from menu bar')}
  else if(b.dataset.a==='copy'){await api('copy',id);toast('Copied to clipboard')}
- else if(b.dataset.a==='edit'){edit(i)}
+ else if(b.dataset.a==='edit'){if(i.no_account)toast('This item has no account; edit it in Keychain Access');else edit(i)}
  else if(b.dataset.a==='del'){if(confirm(`Delete "${i.service}"${i.account?' / '+i.account:''} from the keychain?`)){await api('delete',id);toast('Deleted');load()}}}
  catch(e){toast('Error: '+e.message)}};
 function edit(i){const f=$('#f');f.reset();$('#dt').textContent=i?'Update key':'New key';
@@ -409,16 +731,110 @@ function edit(i){const f=$('#f');f.reset();$('#dt').textContent=i?'Update key':'
  f.service.readOnly=f.account.readOnly=!!i;f.secret.placeholder=i?'new value':'';$('#dlg').showModal()}
 $('#dlg').onclose=async()=>{if($('#dlg').returnValue!=='ok')return;const f=$('#f');
  try{await api('save',{service:f.service.value,account:f.account.value,secret:f.secret.value,comment:f.comment.value});toast('Saved');load()}catch(e){toast('Error: '+e.message)}};
-$('#q').oninput=render;$('#mine').onchange=render;load();
+$('#q').oninput=render;$('#mine').onchange=render;$('#reload').onclick=load;$('#new').onclick=()=>edit();
+(async()=>{if(CODE){try{TOKEN=(await api('session',{code:CODE})).token;sessionStorage.setItem('keyz',TOKEN)}catch(e){}}
+ if(!TOKEN){$('#count').textContent='Open keyz from the 🔑 menu bar icon to sign in.';return}load()})();
 </script></body></html>"""
 
 
-def run_menubar(url):
+def make_window_support(port):
+    """Native window (WKWebView) for the manager: no browser, no extensions, nothing on disk."""
+    import objc
+    from AppKit import (NSAlert, NSApp, NSBackingStoreBuffered, NSMakeRect, NSMenu,
+                        NSMenuItem, NSWindow)
+    from Foundation import NSObject, NSURL, NSURLRequest
+    from WebKit import WKWebView, WKWebViewConfiguration, WKWebsiteDataStore
+
+    origin = f"http://127.0.0.1:{port}"
+
+    class Delegate(NSObject):
+        # JS confirm()/alert() need native dialogs in WKWebView.
+        def webView_runJavaScriptConfirmPanelWithMessage_initiatedByFrame_completionHandler_(
+                self, _wv, message, _frame, handler):
+            a = NSAlert.alloc().init()
+            a.setMessageText_(message)
+            a.addButtonWithTitle_("OK")
+            a.addButtonWithTitle_("Cancel")
+            handler(a.runModal() == 1000)
+
+        def webView_runJavaScriptAlertPanelWithMessage_initiatedByFrame_completionHandler_(
+                self, _wv, message, _frame, handler):
+            a = NSAlert.alloc().init()
+            a.setMessageText_(message)
+            a.runModal()
+            handler()
+
+        # Only ever show keyz's own page; refuse to navigate anywhere else.
+        def webView_decidePolicyForNavigationAction_decisionHandler_(self, _wv, action, handler):
+            url = action.request().URL().absoluteString() or ""
+            handler(1 if url.startswith(origin + "/") or url == "about:blank" else 0)
+
+        def windowWillClose_(self, _note):
+            state["view"].loadHTMLString_baseURL_("", None)   # drop the page from memory
+
+    state = {"window": None, "view": None, "delegate": Delegate.alloc().init()}
+
+    # LSUIElement apps have no menu bar menus, so ⌘C/⌘V/⌘A wouldn't work in the form.
+    main = NSMenu.alloc().init()
+    edit_item = NSMenuItem.alloc().init()
+    edit = NSMenu.alloc().initWithTitle_("Edit")
+    for title, sel, key in [("Undo", "undo:", "z"), ("Cut", "cut:", "x"), ("Copy", "copy:", "c"),
+                            ("Paste", "paste:", "v"), ("Select All", "selectAll:", "a"),
+                            ("Close Window", "performClose:", "w")]:
+        edit.addItemWithTitle_action_keyEquivalent_(title, sel, key)
+    edit_item.setSubmenu_(edit)
+    main.addItem_(edit_item)
+    NSApp.setMainMenu_(main)
+
+    def open_window():
+        close_window()
+        cfg = WKWebViewConfiguration.alloc().init()
+        cfg.setWebsiteDataStore_(WKWebsiteDataStore.nonPersistentDataStore())
+        view = WKWebView.alloc().initWithFrame_configuration_(NSMakeRect(0, 0, 980, 640), cfg)
+        view.setUIDelegate_(state["delegate"])
+        view.setNavigationDelegate_(state["delegate"])
+        win = NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(
+            NSMakeRect(0, 0, 980, 640), 1 | 2 | 4 | 8, NSBackingStoreBuffered, False)
+        win.setTitle_("keyz")
+        win.setReleasedWhenClosed_(False)
+        win.setContentView_(view)
+        win.setDelegate_(state["delegate"])
+        win.center()
+        state["window"], state["view"] = win, view
+        view.loadRequest_(NSURLRequest.requestWithURL_(NSURL.URLWithString_(new_launch_url(port))))
+        NSApp.activateIgnoringOtherApps_(True)
+        win.makeKeyAndOrderFront_(None)
+
+    def close_window():
+        if state["window"] is not None:
+            state["window"].close()
+            state["window"] = state["view"] = None
+
+    return open_window, close_window
+
+
+def run_menubar(port):
     """Menu bar icon: open the manager, copy keyz keys, encrypted iCloud backups."""
     import rumps
     from AppKit import NSBundle, NSOpenPanel, NSURL
+    from AppKit import NSApplication
+    from Foundation import NSDistributedNotificationCenter, NSObject
     # Hide the Python Dock icon: behave like a menu-bar-only (LSUIElement) app.
     NSBundle.mainBundle().infoDictionary()["LSUIElement"] = "1"
+    NSApplication.sharedApplication()
+    open_window, close_window = make_window_support(port)
+
+    def lock(_=None):
+        lock_now()
+        close_window()
+
+    class LockWatcher(NSObject):
+        def screenLocked_(self, _note):
+            lock()
+
+    watcher = LockWatcher.alloc().init()
+    NSDistributedNotificationCenter.defaultCenter().addObserver_selector_name_object_(
+        watcher, "screenLocked:", "com.apple.screenIsLocked", None)
 
     def flash(sym="✅"):
         app.title = sym
@@ -434,26 +850,60 @@ def run_menubar(url):
         def __init__(self):
             super().__init__("keyz", title="🔑", quit_button=None)
             self.backup_error = None
+            try:
+                migrate_legacy_passphrase()
+            except Exception as e:
+                self.backup_error = f"couldn't upgrade backup key: {e}"
             self.rebuild()
 
         # ---- backup actions
         def setup_backup(self, _=None):
-            first = backup_passphrase() is None
+            try:
+                require_user("set the keyz backup passphrase")
+            except PermissionError:
+                return
+            first = not backup_configured()
             pw = ask("Choose a backup passphrase (min 12 chars).\n\n"
-                     "Save it in a second place too, e.g. on paper or in another password "
-                     "manager. You need it to restore if this Mac is lost.")
+                     "keyz does NOT store it, on this Mac or anywhere else. Write it down or "
+                     "keep it in another password manager: without it, backups can't be "
+                     "restored.")
             if pw is None:
                 return
             if ask("Type the passphrase again to confirm.") != pw:
                 return rumps.alert("keyz", "Passphrases didn't match. Nothing changed.")
             try:
-                set_backup_passphrase(pw)
+                save_backup_key(make_backup_key(pw))
+                if has_legacy_passphrase():
+                    delete_item(*PASS_ID)
                 self.do_backup()
                 if not first:
                     rumps.alert("keyz", "Passphrase changed. New backups use it; older backups "
                                         "still need the old passphrase.")
             except Exception as e:
                 rumps.alert("keyz", str(e))
+            self.rebuild()
+
+        def finish_upgrade(self, _=None):
+            try:
+                require_user("show your backup passphrase")
+                pw = get_secret(*PASS_ID)
+            except PermissionError:
+                return
+            except Exception as e:
+                return rumps.alert("keyz", str(e))
+            r = rumps.alert("Save your backup passphrase",
+                            f"{pw}\n\nkeyz will stop storing this on your Mac, so someone at "
+                            "your Mac can't use it to open your iCloud backups. You'll need it "
+                            "to restore. Write it down or keep it in another password manager "
+                            "before you continue.",
+                            ok="I've saved it: remove it from this Mac", cancel="Not yet")
+            del pw
+            if r == 1:
+                try:
+                    delete_item(*PASS_ID)
+                    rumps.alert("keyz", "Done. Backups carry on automatically.")
+                except Exception as e:
+                    rumps.alert("keyz", str(e))
             self.rebuild()
 
         def do_backup(self, _=None, quiet=False):
@@ -469,6 +919,10 @@ def run_menubar(url):
             self.rebuild()
 
         def do_restore(self, _=None):
+            try:
+                require_user("restore keys from a backup")
+            except PermissionError:
+                return
             panel = NSOpenPanel.openPanel()
             panel.setDirectoryURL_(NSURL.fileURLWithPath_(BACKUP_DIR))
             panel.setAllowedFileTypes_(["keyzbak"])
@@ -479,12 +933,17 @@ def run_menubar(url):
             pw = ask(f"Passphrase for {os.path.basename(path)}:")
             if pw is None:
                 return
-            if rumps.alert("Restore keys?", "Keys in the backup will be added, and any with "
-                           "the same service + account will be overwritten.",
+            try:
+                rows = load_backup(path, pw)
+            except Exception as e:
+                return rumps.alert("keyz restore failed", str(e))
+            if not rows:
+                return rumps.alert("keyz", "That backup has no keys in it.")
+            if rumps.alert("Restore these keys?", describe_restore(rows),
                            ok="Restore", cancel="Cancel") != 1:
                 return
             try:
-                n = restore(path, pw)
+                n = apply_restore(rows)
                 rumps.alert("keyz", f"Restored {n} key(s).")
             except Exception as e:
                 rumps.alert("keyz restore failed", str(e))
@@ -495,8 +954,13 @@ def run_menubar(url):
             def copier(item):
                 def cb(_):
                     try:
-                        copy_to_clipboard(get_secret(item["service"], item["account"]))
+                        require_user(f"copy the value of {item['service']}",
+                                     scope=(item["service"], item["account"], item["no_account"]))
+                        copy_to_clipboard(get_secret(item["service"], item["account"],
+                                                     item["no_account"]))
                         flash()
+                    except PermissionError:
+                        pass                                # cancelled Touch ID: no alert
                     except Exception as e:
                         rumps.alert("keyz", str(e))
                 return cb
@@ -510,7 +974,9 @@ def run_menubar(url):
                 copy_menu.add(rumps.MenuItem("(star keys in Open keyz… to add them here)"))
 
             bk = rumps.MenuItem("iCloud backup")
-            if backup_passphrase() is None:
+            if has_legacy_passphrase():
+                bk.add(rumps.MenuItem("⚠️ Finish backup upgrade…", callback=self.finish_upgrade))
+            if not backup_configured():
                 bk.add(rumps.MenuItem("Set up encrypted backup…", callback=self.setup_backup))
             else:
                 t = last_backup_time()
@@ -526,10 +992,11 @@ def run_menubar(url):
 
             self.menu.clear()
             self.menu = [
-                rumps.MenuItem("Open keyz…", callback=lambda _: webbrowser.open(url)),
+                rumps.MenuItem("Open keyz…", callback=lambda _: open_window()),
                 copy_menu,
                 bk,
                 rumps.MenuItem("Refresh", callback=self.rebuild),
+                rumps.MenuItem("Lock now", callback=lock),
                 None,
                 rumps.MenuItem("Quit keyz", callback=lambda _: rumps.quit_application()),
             ]
@@ -537,7 +1004,7 @@ def run_menubar(url):
         @rumps.timer(10)
         def tick(self, _):
             items = list_items()
-            if backup_passphrase() is not None and needs_backup(items):
+            if backup_configured() and needs_backup(items):
                 return self.do_backup(quiet=True)   # backs up + rebuilds the menu
             sig = [(i["service"], i["account"]) for i in items if in_menu(i)]
             if sig != getattr(self, "_sig", None):  # only redraw the menu when it changed
@@ -550,8 +1017,11 @@ def run_menubar(url):
 
 def cli_restore(path):
     import getpass
-    n = restore(path, getpass.getpass(f"Passphrase for {os.path.basename(path)}: "))
-    print(f"Restored {n} key(s) into the login keychain.")
+    rows = load_backup(path, getpass.getpass(f"Passphrase for {os.path.basename(path)}: "))
+    print(describe_restore(rows))
+    if input("Restore these keys? [y/N] ").strip().lower() != "y":
+        return print("Nothing changed.")
+    print(f"Restored {apply_restore(rows)} key(s) into the login keychain.")
 
 
 def main():
@@ -562,17 +1032,17 @@ def main():
         return print(f"Backed up {n} key(s) to {path}")
     srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     port = srv.server_address[1]
-    url = f"http://127.0.0.1:{port}/#t={TOKEN}"
-    print(f"keyz running at {url}", flush=True)
+    print(f"keyz running on 127.0.0.1:{port}", flush=True)   # no token in logs
     if "--web" in sys.argv:
-        webbrowser.open(url)
+        webbrowser.open(new_launch_url(port))
+        print("Link expired? Restart keyz (Ctrl+C, then run again).")
         try:
             srv.serve_forever()
         except KeyboardInterrupt:
             print("\nbye")
         return
     threading.Thread(target=srv.serve_forever, daemon=True).start()
-    run_menubar(url)
+    run_menubar(port)
 
 
 if __name__ == "__main__":

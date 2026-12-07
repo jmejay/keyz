@@ -1,0 +1,10 @@
+# Exact versions keyz is tested with. Update deliberately, not automatically.
+cffi==2.1.1
+cryptography==51.0.1
+pycparser==3.12
+pyobjc-core==13.1
+pyobjc-framework-Cocoa==13.1
+pyobjc-framework-LocalAuthentication==13.1
+pyobjc-framework-Security==13.1
+pyobjc-framework-WebKit==13.1
+rumps==0.4.0
