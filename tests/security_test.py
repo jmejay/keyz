@@ -127,7 +127,7 @@ for ep in ["save","delete","fav"]:
 check("old passphrase item still intact", keyz.get_secret(*keyz.PASS_ID)=="legacy pass phrase")
 print("== Touch ID gate (simulated)")
 real=keyz.require_user
-def deny(reason): raise PermissionError("not authorised")
+def deny(reason, scope=None): raise PermissionError("not authorised")
 keyz.require_user=deny
 st,b,_=req("POST","/api/reveal",{"service":S,"account":"acct"},T)
 check("reveal refused when Touch ID denied", st==400 and b"ok" not in b)
@@ -141,12 +141,14 @@ keyz.require_user=deny
 check("save refused when Touch ID denied", req("POST","/api/save",{"service":S,"account":"acct","secret":"x"},T)[0]==400 and keyz.get_secret(S,"acct")=="new")
 check("delete refused when Touch ID denied", req("POST","/api/delete",{"service":S,"account":"acct"},T)[0]==400 and keyz.get_secret(S,"acct")=="new")
 keyz.require_user=real
-keyz._auth[(S,"acct",False)]=time.time()+60
-check("grace covers the approved key", real("x",scope=(S,"acct",False)) is None)
+keyz._auth[keyz.KEYS]=time.time()+60
+check("grace covers reveal / copy / save of any key", real("x",scope=keyz.KEYS) is None)
 import unittest.mock as um
 with um.patch.dict(sys.modules, {"LocalAuthentication": None}):
-    try: real("x",scope=(S,"other",False)); check("grace doesn't cover other keys",False)
-    except PermissionError: check("grace doesn't cover other keys",True)
+    keyz._auth[keyz.KEYS]=time.time()-1
+    try: real("x",scope=keyz.KEYS); check("grace expires",False)
+    except PermissionError: check("grace expires",True)
+    keyz._auth[keyz.KEYS]=time.time()+60
     try: real("x"); check("unscoped actions always prompt",False)
     except PermissionError: check("unscoped actions always prompt",True)
 print("== sign-out")
@@ -163,5 +165,20 @@ keyz.CLIPBOARD_CLEAR_SECONDS=1; keyz.copy_to_clipboard("clip-secret")
 check("clipboard set", subprocess.run(["pbpaste"],capture_output=True,text=True).stdout=="clip-secret")
 time.sleep(1.5); check("clipboard auto-cleared", subprocess.run(["pbpaste"],capture_output=True,text=True).stdout=="")
 keyz.set_fav("a","b",True); check("favourites file private (600)", oct(os.stat(keyz.FAV_FILE).st_mode&0o777)=="0o600")
+print("== item with no account")
+import Security as Sec
+from Foundation import NSData
+NA="keyz-SECTEST-noacct"
+Sec.SecItemAdd({Sec.kSecClass:Sec.kSecClassGenericPassword,Sec.kSecAttrService:NA,Sec.kSecValueData:NSData.dataWithBytes_length_(b"old",3)},None)
+na_item=[i for i in keyz.list_items() if i["service"]==NA]
+check("no-account item listed as no_account", len(na_item)==1 and na_item[0]["no_account"])
+keyz.update_no_account(NA,"new value","keyz")
+na_item=[i for i in keyz.list_items() if i["service"]==NA]
+check("no-account item updated in place", len(na_item)==1 and na_item[0]["no_account"]
+      and keyz.get_secret(NA,"",True)=="new value" and na_item[0]["comment"]=="keyz")
+try: keyz.update_no_account(NA,"x\ny"); check("no-account update refuses line breaks", False)
+except ValueError: check("no-account update refuses line breaks", True)
+keyz.delete_item(NA,"",True)
+check("no-account test item removed", not any(i["service"]==NA for i in keyz.list_items()))
 keyz.delete_item(S,"acct"); keyz.delete_item(*keyz.PASS_ID)
 print("\nFAILURES:",fails or "none")

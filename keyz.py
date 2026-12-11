@@ -28,7 +28,8 @@ SECURITY = "/usr/bin/security"
 SESSION = secrets.token_urlsafe(32)     # per-run API token, handed to the page via a one-time code
 MAX_BODY = 1 << 20
 CLIPBOARD_CLEAR_SECONDS = 30
-AUTH_GRACE_SECONDS = 60                 # one Touch ID / password approval covers this long
+AUTH_GRACE_SECONDS = 120                # one approval covers reveal / copy / save of any key this long
+KEYS = "keys"                           # shared approval scope for everyday key actions
 SESSION_IDLE_SECONDS = 600              # the manager signs itself out after 10 min idle
 os.umask(0o077)                         # files keyz writes are private to you
 
@@ -164,6 +165,34 @@ def _add_cmd(service, account, secret, label="", comment=""):
     return cmd
 
 
+def update_no_account(service, secret, comment=""):
+    """Change the value of an item that has no account attribute, in place.
+
+    `security add-generic-password -U` can't match these (an empty -a is a different item),
+    so use SecItemUpdate. Updating in place keeps the item's access list, so the app that
+    made it can still read it without asking.
+    """
+    _validate(service, "", secret, "", comment)
+    import Security as Sec
+    from Foundation import NSData
+    err, found = Sec.SecItemCopyMatching({
+        Sec.kSecClass: Sec.kSecClassGenericPassword, Sec.kSecAttrService: service,
+        Sec.kSecMatchLimit: Sec.kSecMatchLimitAll, Sec.kSecReturnAttributes: True,
+        Sec.kSecReturnPersistentRef: True}, None)
+    if err != 0:
+        raise RuntimeError(f"not found / access denied ({err})")
+    refs = [f[Sec.kSecValuePersistentRef] for f in found if not f.get(Sec.kSecAttrAccount)]
+    if len(refs) != 1:
+        raise RuntimeError("ambiguous item: edit it in Keychain Access instead")
+    data = secret.encode()
+    err = Sec.SecItemUpdate(
+        {Sec.kSecClass: Sec.kSecClassGenericPassword, Sec.kSecValuePersistentRef: refs[0]},
+        {Sec.kSecValueData: NSData.dataWithBytes_length_(data, len(data)),
+         Sec.kSecAttrComment: comment})
+    if err != 0:
+        raise RuntimeError(f"update failed ({err})")
+
+
 def set_secret(service, account, secret, label="", comment=""):
     # Passed over stdin (security -i) so the secret never shows up in `ps`.
     cmd = _add_cmd(service, account, secret, label, comment)
@@ -253,8 +282,9 @@ _last_seen = {"t": time.time()}
 
 def require_user(reason, scope=None):
     """Block until the user approves with Touch ID / Mac password, or raise. Fails closed.
-    With a scope (one key), the approval covers just that key for AUTH_GRACE_SECONDS;
-    without one, it covers only this action."""
+    With a scope (KEYS for reveal, copy and save), one approval covers every action in that
+    scope for AUTH_GRACE_SECONDS; without one (delete, passphrase, restore), it covers only
+    this action."""
     with _auth_lock:                       # one prompt at a time
         if scope is not None and time.time() < _auth.get(scope, 0):
             return
@@ -631,21 +661,24 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/list":
                 return self._send(200, {"items": list_items()})
             if path == "/api/reveal":
-                require_user(f"show the value of {s}", scope=(s, a, na))
+                require_user(f"show the value of {s}", scope=KEYS)
                 return self._send(200, {"secret": get_secret(s, a, na)})
             if path == "/api/copy":
-                require_user(f"copy the value of {s}", scope=(s, a, na))
+                require_user(f"copy the value of {s}", scope=KEYS)
                 copy_to_clipboard(get_secret(s, a, na))
                 return self._send(200, {"ok": True})
             if path in ("/api/save", "/api/fav", "/api/delete") and is_protected(s, a):
                 raise ValueError("the backup passphrase is managed from the menu bar "
                                  "(iCloud backup > Change passphrase)")
+            if path == "/api/save" and na:
+                _validate(s, "", body.get("secret", ""), "", body.get("comment", ""))
+                require_user(f"save {s}", scope=KEYS)
+                update_no_account(s, body.get("secret", ""), body.get("comment", ""))
+                return self._send(200, {"ok": True})
             if path == "/api/save":
-                if na:
-                    raise ValueError("this item has no account; edit it in Keychain Access")
                 _add_cmd(s, a, body.get("secret", ""), body.get("label", ""),
                          body.get("comment", ""))           # validate before prompting
-                require_user(f"save {s}")
+                require_user(f"save {s}", scope=KEYS)
                 set_secret(s, a, body.get("secret", ""), body.get("label", ""),
                            body.get("comment", ""))
                 return self._send(200, {"ok": True})
@@ -679,7 +712,7 @@ th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--line);verti
 td.act{white-space:nowrap;text-align:right}td.act button{padding:3px 8px;font-size:12px}
 button.star{border:0;background:none;padding:0 4px;font-size:16px;color:#e8a400}.sec{font-family:ui-monospace,Menlo,monospace;word-break:break-all;font-size:12px}.mut{color:var(--mut)}
 dialog{border:1px solid var(--line);border-radius:12px;background:var(--card);color:var(--fg);padding:20px;width:min(460px,92vw)}
-dialog::backdrop{background:#0006}dialog label{display:block;margin:10px 0 4px;color:var(--mut);font-size:12px}dialog input{width:100%}
+dialog::backdrop{background:#0006}dialog label{display:block;margin:10px 0 4px;color:var(--mut);font-size:12px}dialog input{width:100%}code{font-family:ui-monospace,Menlo,monospace;font-size:11px}.cmdrow{display:flex;gap:6px;align-items:stretch}.cmdrow button{padding:3px 10px;font-size:12px}.cmd{display:block;flex:1;padding:7px 10px;border:1px solid var(--line);border-radius:7px;word-break:break-all;color:var(--mut);user-select:all}.hint{color:var(--mut);font-size:11px;margin-top:4px}.opt{font-weight:400;opacity:.7}
 .row{display:flex;gap:8px;justify-content:flex-end;margin-top:16px}
 #toast{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);background:var(--fg);color:var(--bg);padding:8px 14px;border-radius:8px;opacity:0;transition:.2s}
 #toast.on{opacity:1}#count{margin-bottom:8px}#dt{margin:0}
@@ -688,13 +721,16 @@ dialog::backdrop{background:#0006}dialog label{display:block;margin:10px 0 4px;c
 <label class="chk"><input type="checkbox" id="mine"> only menu items (★ + keyz)</label>
 <button id="reload">↻</button><button class="pri" id="new">+ New key</button></header>
 <main><div id="count" class="mut"></div>
-<table><thead><tr><th title="Star to show in the menu bar">★</th><th>Service</th><th>Account</th><th>Value</th><th>Modified</th><th></th></tr></thead><tbody id="rows"></tbody></table></main>
+<table><thead><tr><th title="Star to show in the menu bar">★</th><th title="Keychain Access: Where / Name. Look up with security -s">Service</th><th title="Keychain Access: Account. Look up with security -a">Account</th><th>Value</th><th>Modified</th><th></th></tr></thead><tbody id="rows"></tbody></table></main>
 <dialog id="dlg"><form method="dialog" id="f">
 <h3 id="dt">New key</h3>
-<label>Service (name)</label><input name="service" required>
-<label>Account</label><input name="account" placeholder="e.g. your username / env">
+<label>Service <span class="opt">· Keychain's "Where" and "Name"</span></label><input name="service" required placeholder="e.g. OPENAI_API_KEY or github.com">
+<div class="hint">The name you look the secret up by. Scripts read it with <code>security … -s</code>.</div>
+<label>Account <span class="opt">· Keychain's "Account" (optional)</span></label><input name="account" placeholder="e.g. work, prod, or your username">
+<div class="hint">Keeps several secrets under one service, such as a work key and a personal key. Service and account together identify the key, so saving the same pair again replaces its value.</div>
 <label>Secret</label><input name="secret" type="password" required autocomplete="off">
 <label>Comment</label><input name="comment">
+<label>Read it from a script</label><div class="cmdrow"><code id="cmd" class="cmd"></code><button type="button" id="cmdcopy">Copy</button></div>
 <div class="row"><button value="cancel" formnovalidate>Cancel</button><button class="pri" value="ok">Save</button></div>
 </form></dialog>
 <div id="toast"></div>
@@ -705,6 +741,8 @@ history.replaceState(null,'',location.pathname);
 let items=[], shown={}, view=[];
 const $=s=>document.querySelector(s);
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const shq=s=>/^[A-Za-z0-9_.@%+=:,\/-]+$/.test(s)?s:"'"+s.replace(/'/g,"'\\''")+"'";
+function showCmd(){const f=$('#f');$('#cmd').textContent='security find-generic-password -s '+shq(f.service.value||'SERVICE')+(editing?.no_account?'':' -a '+shq(f.account.value))+' -w'}
 function toast(m){const t=$('#toast');t.textContent=m;t.classList.add('on');clearTimeout(t._h);t._h=setTimeout(()=>t.classList.remove('on'),1800)}
 async function api(p,b={}){const r=await fetch('/api/'+p,{method:'POST',headers:{'X-Keyz':'1','X-Keyz-Token':TOKEN||'','Content-Type':'application/json'},body:JSON.stringify(b)});
  const j=await r.json();if(r.status===403&&p!=='session')signedOut();if(!r.ok)throw new Error(j.error||r.status);return j}
@@ -723,14 +761,19 @@ $('#rows').onclick=async e=>{const b=e.target.closest('button');if(!b)return;con
  try{if(b.dataset.a==='reveal'){if(k in shown)delete shown[k];else{shown[k]=(await api('reveal',id)).secret;setTimeout(()=>{delete shown[k];render()},30000)}render()}
  else if(b.dataset.a==='fav'){await api('fav',{...id,on:!i.fav});i.fav=!i.fav;render();toast(i.fav?'Added to menu bar':'Removed from menu bar')}
  else if(b.dataset.a==='copy'){await api('copy',id);toast('Copied to clipboard')}
- else if(b.dataset.a==='edit'){if(i.no_account)toast('This item has no account; edit it in Keychain Access');else edit(i)}
+ else if(b.dataset.a==='edit')edit(i)
  else if(b.dataset.a==='del'){if(confirm(`Delete "${i.service}"${i.account?' / '+i.account:''} from the keychain?`)){await api('delete',id);toast('Deleted');load()}}}
  catch(e){toast('Error: '+e.message)}};
-function edit(i){const f=$('#f');f.reset();$('#dt').textContent=i?'Update key':'New key';
+let editing=null;
+function edit(i){editing=i||null;const f=$('#f');f.reset();$('#dt').textContent=i?'Update key':'New key';
  f.service.value=i?.service||'';f.account.value=i?.account||'';f.comment.value=i?i.comment:'keyz';
- f.service.readOnly=f.account.readOnly=!!i;f.secret.placeholder=i?'new value':'';$('#dlg').showModal()}
+ f.service.readOnly=f.account.readOnly=!!i;showCmd();f.secret.placeholder=i?'new value':'';f.account.placeholder=i?.no_account?'(none: this item has no account)':'e.g. work, prod, or your username';$('#dlg').showModal()}
+$('#f').addEventListener('input',showCmd);
+$('#cmdcopy').onclick=async()=>{const t=$('#cmd').textContent;
+ try{await navigator.clipboard.writeText(t)}catch{const r=document.createRange();r.selectNodeContents($('#cmd'));const sel=getSelection();sel.removeAllRanges();sel.addRange(r);document.execCommand('copy');sel.removeAllRanges()}
+ const b=$('#cmdcopy');b.textContent='Copied';clearTimeout(b._h);b._h=setTimeout(()=>b.textContent='Copy',1500)};
 $('#dlg').onclose=async()=>{if($('#dlg').returnValue!=='ok')return;const f=$('#f');
- try{await api('save',{service:f.service.value,account:f.account.value,secret:f.secret.value,comment:f.comment.value});toast('Saved');load()}catch(e){toast('Error: '+e.message)}};
+ try{await api('save',{service:f.service.value,account:f.account.value,no_account:editing?.no_account===true,secret:f.secret.value,comment:f.comment.value});toast('Saved');load()}catch(e){toast('Error: '+e.message)}};
 $('#q').oninput=render;$('#mine').onchange=render;$('#reload').onclick=load;$('#new').onclick=()=>edit();
 (async()=>{if(CODE){try{TOKEN=(await api('session',{code:CODE})).token;sessionStorage.setItem('keyz',TOKEN)}catch(e){}}
  if(!TOKEN){$('#count').textContent='Open keyz from the 🔑 menu bar icon to sign in.';return}load()})();
@@ -954,8 +997,7 @@ def run_menubar(port):
             def copier(item):
                 def cb(_):
                     try:
-                        require_user(f"copy the value of {item['service']}",
-                                     scope=(item["service"], item["account"], item["no_account"]))
+                        require_user(f"copy the value of {item['service']}", scope=KEYS)
                         copy_to_clipboard(get_secret(item["service"], item["account"],
                                                      item["no_account"]))
                         flash()

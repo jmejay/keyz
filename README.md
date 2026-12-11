@@ -62,7 +62,7 @@ Your keychain items, backups and the folder itself are left untouched. Delete th
 - **Search** by service, account or label.
 - **+ New key**: enter a *service* (the key's name, e.g. `openai-api`), an optional *account* (e.g. `prod`) and the secret. Keys created here are tagged `keyz`. ⌘V works for pasting.
 - **Reveal / Copy / Edit / Delete** on each row.
-  - All four ask for **Touch ID or your Mac password**. For Reveal and Copy, one approval covers that key (only that key) for 60 seconds.
+  - All four ask for **Touch ID or your Mac password**. One approval covers Reveal, Copy and Save for any key for 2 minutes. Delete always asks.
   - Revealed values hide themselves after 30 seconds.
   - Edit changes the value only. To rename a key, create a new one and delete the old one.
 - **☆ / ★**: star a key to add it to the menu bar's Copy list. This works for any item, including ones created by other apps.
@@ -123,7 +123,7 @@ keyz is designed for **one person on their own Mac**. It is a small, readable to
 
 | Threat | Protection |
 |---|---|
-| **Someone at your unlocked Mac, using keyz** | Revealing, copying, saving and deleting keys, changing the backup passphrase and restoring all need **Touch ID or your Mac password**. A reveal/copy approval covers only that key, for 60 s. **Lock now**, screen lock and 10 min idle all sign you out. *This guards the keyz app only; see "What it can't protect against".* |
+| **Someone at your unlocked Mac, using keyz** | Revealing, copying, saving and deleting keys, changing the backup passphrase and restoring all need **Touch ID or your Mac password**. One approval covers reveal, copy and save of any key for 2 min; delete, passphrase and restore always ask. **Lock now**, screen lock and 10 min idle all sign you out. *This guards the keyz app only; see "What it can't protect against".* |
 | **Someone at your unlocked Mac, going after your backups** | Your backup passphrase is **not stored on the Mac**. Backups are encrypted to a public key (X25519), so nothing on the Mac can decrypt them. |
 | **Browser extensions** | The manager runs in its own native window, not your browser. That window uses a private, in-memory web view that saves nothing to disk and won't load any other site. |
 | **Other websites in your browser** | The local server only accepts requests that carry its exact `127.0.0.1:<port>` Host header (blocks DNS rebinding) and no foreign `Origin`. Requests also need a JSON content type, a custom header and the session token, which together block cross-site requests. |
@@ -156,7 +156,7 @@ An automated test suite (`tests/security_test.py`, 78 checks) covers:
 - old-format backups and the upgrade path
 - the restore safeguards
 - every web-server rejection path (Host, Origin, content type, token, single-use and expired codes, oversized bodies)
-- the Touch ID gate (approved, denied, and scoped to one key)
+- the Touch ID gate (approved, denied, the 2-minute grace and actions that always ask)
 - lock and idle sign-out
 - clipboard auto-clear
 - file permissions
